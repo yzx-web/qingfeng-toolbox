@@ -54,27 +54,43 @@ jobs:
           Pop-Location
           if ($code -ne 0) { throw ('dotnet publish app failed ' + $code) }
 
-      - name: Restore pri and WinUI runtime, prepare installer payload
+      - name: Restore pri and WinUI XAML runtime
         shell: pwsh
         run: |
-          Push-Location src
-          $pri = 'TubaWinUi3.WinUI3/bin/x64/Release/net10.0-windows10.0.26100.0/win-x64/TubaWinUi3.pri'
-          if (Test-Path -LiteralPath $pri) { Copy-Item -LiteralPath $pri -Destination 'publish_x64' -Force } else { Write-Warning 'pri not found' }
-          $candDir = Get-ChildItem -Path (Join-Path $env:USERPROFILE '.nuget/packages/microsoft.windowsappsdk.winui/*/runtimes-framework/win-x64/native') -Directory -ErrorAction SilentlyContinue | Sort-Object FullName | Select-Object -Last 1
-          if ($candDir) {
-            Get-ChildItem -LiteralPath $candDir.FullName -Force | ForEach-Object {
-              if ($_.PSIsContainer) { $t = Join-Path 'publish_x64' $_.Name; New-Item -ItemType Directory -Path $t -Force | Out-Null; Copy-Item -Path (Join-Path $_.FullName '*') -Destination $t -Recurse -Force }
-              else { Copy-Item -LiteralPath $_.FullName -Destination 'publish_x64' -Force }
-            }
-            Write-Host ('Restored WinUI runtime from ' + $candDir.FullName)
-          } else { Write-Warning 'winui runtime nuget folder not found' }
-          if (Test-Path -LiteralPath 'publish_x64_installer') { Remove-Item -LiteralPath 'publish_x64_installer' -Recurse -Force }
-          Copy-Item -LiteralPath 'publish_x64' -Destination 'publish_x64_installer' -Recurse -Force
-          if (Test-Path -LiteralPath $pri) { Copy-Item -LiteralPath $pri -Destination 'publish_x64_installer' -Force }
-          New-Item -ItemType File -Path 'publish_x64_installer/.installed' -Force | Out-Null
-          & ./scripts/build-trim-publish.ps1 -Root 'publish_x64','publish_x64_installer'
-          & ./scripts/build-prune-tools.ps1 -Root 'publish_x64','publish_x64_installer' -Arch 'x64'
-          Pop-Location
+          $ErrorActionPreference = 'Continue'
+          & {
+            Push-Location src
+            $pri = 'TubaWinUi3.WinUI3/bin/x64/Release/net10.0-windows10.0.26100.0/win-x64/TubaWinUi3.pri'
+            if (Test-Path -LiteralPath $pri) { Copy-Item -LiteralPath $pri -Destination 'publish_x64' -Force; Write-Host 'pri restored' } else { Write-Warning 'pri not found' }
+            $candDir = Get-ChildItem -Path (Join-Path $env:USERPROFILE '.nuget/packages/microsoft.windowsappsdk.winui/*/runtimes-framework/win-x64/native') -Directory -ErrorAction SilentlyContinue | Sort-Object FullName | Select-Object -Last 1
+            if ($candDir) {
+              Get-ChildItem -LiteralPath $candDir.FullName -Force | ForEach-Object {
+                if ($_.PSIsContainer) { $t = Join-Path 'publish_x64' $_.Name; New-Item -ItemType Directory -Path $t -Force | Out-Null; Copy-Item -Path (Join-Path $_.FullName '*') -Destination $t -Recurse -Force -ErrorAction Continue }
+                else { Copy-Item -LiteralPath $_.FullName -Destination 'publish_x64' -Force -ErrorAction Continue }
+              }
+              Write-Host ('Restored WinUI runtime from ' + $candDir.FullName)
+            } else { Write-Warning 'winui runtime nuget folder not found' }
+            Write-Host ('publish_x64 files: ' + (Get-ChildItem -LiteralPath 'publish_x64' -Recurse -File | Measure-Object).Count)
+            Pop-Location
+          } *> $env:GITHUB_WORKSPACE/restore.log
+          Get-Content $env:GITHUB_WORKSPACE/restore.log
+
+      - name: Prepare installer payload
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          & {
+            Push-Location src
+            if (Test-Path -LiteralPath 'publish_x64_installer') { Remove-Item -LiteralPath 'publish_x64_installer' -Recurse -Force }
+            Copy-Item -LiteralPath 'publish_x64' -Destination 'publish_x64_installer' -Recurse -Force -ErrorAction Continue
+            $pri2 = 'TubaWinUi3.WinUI3/bin/x64/Release/net10.0-windows10.0.26100.0/win-x64/TubaWinUi3.pri'
+            if (Test-Path -LiteralPath $pri2) { Copy-Item -LiteralPath $pri2 -Destination 'publish_x64_installer' -Force }
+            New-Item -ItemType File -Path 'publish_x64_installer/.installed' -Force | Out-Null
+            Write-Host ('publish_x64_installer files: ' + (Get-ChildItem -LiteralPath 'publish_x64_installer' -Recurse -File | Measure-Object).Count)
+            Pop-Location
+            if (-not (Test-Path -LiteralPath 'src/publish_x64_installer/TubaWinUi3.exe')) { Write-Warning 'TubaWinUi3.exe missing in installer payload' }
+          } *> $env:GITHUB_WORKSPACE/payload.log
+          Get-Content $env:GITHUB_WORKSPACE/payload.log
 
       - name: Publish TUI AOT
         shell: pwsh
@@ -139,5 +155,5 @@ jobs:
         run: |
           Set-Content -Path fail.txt -Value ('failed run ' + $env:GITHUB_RUN_NUMBER) -Encoding utf8
           $files = @()
-          foreach ($f in 'patch.log','build-app.log','build-tui.log','build-launcher.log','fail.txt') { if (Test-Path $f) { $files += $f } }
+          foreach ($f in 'patch.log','build-app.log','restore.log','payload.log','build-tui.log','build-launcher.log','fail.txt') { if (Test-Path $f) { $files += $f } }
           gh release create ('build-log-' + $env:GITHUB_RUN_NUMBER) --title ('build log ' + $env:GITHUB_RUN_NUMBER) --notes auto $files
