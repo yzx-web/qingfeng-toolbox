@@ -1,0 +1,126 @@
+name: build-qingfeng-x64
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout build recipe
+        uses: actions/checkout@v4
+
+      - name: Clone upstream tubatools source
+        shell: pwsh
+        run: |
+          git clone --depth 1 https://github.com/luolangaga/tubatools.git src
+          if ($LASTEXITCODE -ne 0) { throw 'git clone failed' }
+
+      - name: Decode and apply QingFeng patch
+        shell: pwsh
+        run: |
+          $gz = [Convert]::FromBase64String([IO.File]::ReadAllText('patch.b64'))
+          $ms = [IO.MemoryStream]::new($gz, $false)
+          $zs = [IO.Compression.GZipStream]::new($ms, [IO.Compression.CompressionMode]::Decompress)
+          $out = [IO.File]::Create('qingfeng_patch.py')
+          $zs.CopyTo($out)
+          $out.Close(); $zs.Close(); $ms.Close()
+          pip install pillow
+          python qingfeng_patch.py src *> patch.log
+          Get-Content patch.log
+          if ($LASTEXITCODE -ne 0) { throw ('patch failed ' + $LASTEXITCODE) }
+
+      - name: Setup .NET SDKs
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            10.0.400
+            8.0.x
+
+      - name: Setup fonttools
+        run: pip install fonttools
+
+      - name: Publish WinUI3 app x64
+        shell: pwsh
+        run: |
+          Push-Location src
+          dotnet publish TubaWinUi3.WinUI3/TubaWinUi3.csproj -c Release -r win-x64 --self-contained true -p:Platform=x64 -p:PublishTrimmed=false -p:PublishReadyToRun=false -p:WindowsAppSDKSelfContained=true -p:WindowsPackageType=None -o publish_x64 *> $env:GITHUB_WORKSPACE/build-app.log
+          $code = $LASTEXITCODE
+          Pop-Location
+          if ($code -ne 0) { throw ('dotnet publish app failed ' + $code) }
+
+      - name: Restore pri for portable
+        shell: pwsh
+        run: |
+          $pri = 'src/TubaWinUi3.WinUI3/bin/x64/Release/net10.0-windows10.0.26100.0/win-x64/TubaWinUi3.pri'
+          if (Test-Path -LiteralPath $pri) { Copy-Item -LiteralPath $pri -Destination 'src/publish_x64' -Force } else { Write-Warning 'pri not found' }
+
+      - name: Publish TUI AOT
+        shell: pwsh
+        run: |
+          Push-Location src
+          dotnet publish TubaWinUi3.Tui/TubaWinUi3.Tui.csproj -c Release -r win-x64 -p:Version=2.0.0 -o publish_tui_x64 *> $env:GITHUB_WORKSPACE/build-tui.log
+          $code = $LASTEXITCODE
+          Pop-Location
+          if ($code -ne 0) { throw ('dotnet publish tui failed ' + $code) }
+
+      - name: Build launcher with zig
+        shell: pwsh
+        run: |
+          pip install ziglang
+          $zigDir = python -c 'import ziglang, os; print(os.path.dirname(ziglang.__file__))'
+          $zig = Get-ChildItem -LiteralPath $zigDir -Recurse -Filter zig.exe | Select-Object -First 1
+          if ($zig) { $env:ZIG_EXE = $zig.FullName }
+          Push-Location src/packaging/Launcher
+          & ./build.ps1 x64 *>&1 | Tee-Object -FilePath $env:GITHUB_WORKSPACE/build-launcher.log
+          Pop-Location
+          if (-not (Test-Path -LiteralPath 'src/packaging/Launcher/bin/清风工具箱WinUI3_x64.exe')) { Copy-Item -LiteralPath 'src/packaging/Launcher/bin/图吧工具箱WinUI3_x64.exe' -Destination 'src/packaging/Launcher/bin/清风工具箱WinUI3_x64.exe' -Force }
+
+      - name: Build Inno Setup installer
+        uses: Minionguyjpro/Inno-Setup-Action@v1.2.5
+        with:
+          path: src/packaging/inno/installer-x64.iss
+
+      - name: Package outputs
+        shell: pwsh
+        run: |
+          $staging = 'portable_staging_x64'
+          $srcDir = Join-Path $staging 'src'
+          if (Test-Path $staging) { Remove-Item $staging -Recurse -Force }
+          New-Item -ItemType Directory -Path $srcDir -Force | Out-Null
+          Get-ChildItem -LiteralPath 'src/publish_x64' | Where-Object { $_.Extension -ne '.pdb' -and $_.Name -ne '.installed' } | Move-Item -Destination $srcDir -Force
+          Copy-Item -LiteralPath 'src/packaging/Launcher/bin/清风工具箱WinUI3_x64.exe' -Destination (Join-Path $staging '清风工具箱WinUI3.exe') -Force
+          $tui = Get-ChildItem 'src/publish_tui_x64' -Filter '*.exe' | Select-Object -First 1
+          Copy-Item -LiteralPath $tui.FullName -Destination (Join-Path $staging $tui.Name) -Force
+          Compress-Archive -Path ($staging + '/*') -DestinationPath '清风工具箱_Portable_2.0.0_x64.zip' -Force
+          $setup = Get-ChildItem -Path 'src/SetupOutput','SetupOutput' -Filter 'QingFengToolbox_Setup_*_x64.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $setup) { throw 'installer not found' }
+          Copy-Item -LiteralPath $setup.FullName -Destination '清风工具箱_Setup_2.0.0_x64.exe' -Force
+          Get-ChildItem -Path . -Filter '清风工具箱_*' | Format-Table Name, Length
+
+      - name: Publish release
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: qingfeng-v2.0.0-build${{ github.run_number }}
+          name: 清风工具箱 v2.0.0 build${{ github.run_number }}
+          body: 基于 tubatools v2.0.0 (GPL-3.0) 的清风工具箱改造构建，由 GitHub Actions 自动编译。
+          files: |
+            清风工具箱_Setup_2.0.0_x64.exe
+            清风工具箱_Portable_2.0.0_x64.zip
+
+      - name: Publish build logs on failure
+        if: failure()
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          Set-Content -Path fail.txt -Value ('failed run ' + $env:GITHUB_RUN_NUMBER) -Encoding utf8
+          $files = @()
+          foreach ($f in 'patch.log','build-app.log','build-tui.log','build-launcher.log','fail.txt') { if (Test-Path $f) { $files += $f } }
+          gh release create ('build-log-' + $env:GITHUB_RUN_NUMBER) --title ('build log ' + $env:GITHUB_RUN_NUMBER) --notes auto $files
