@@ -54,11 +54,27 @@ jobs:
           Pop-Location
           if ($code -ne 0) { throw ('dotnet publish app failed ' + $code) }
 
-      - name: Restore pri for portable
+      - name: Restore pri and WinUI runtime, prepare installer payload
         shell: pwsh
         run: |
-          $pri = 'src/TubaWinUi3.WinUI3/bin/x64/Release/net10.0-windows10.0.26100.0/win-x64/TubaWinUi3.pri'
-          if (Test-Path -LiteralPath $pri) { Copy-Item -LiteralPath $pri -Destination 'src/publish_x64' -Force } else { Write-Warning 'pri not found' }
+          Push-Location src
+          $pri = 'TubaWinUi3.WinUI3/bin/x64/Release/net10.0-windows10.0.26100.0/win-x64/TubaWinUi3.pri'
+          if (Test-Path -LiteralPath $pri) { Copy-Item -LiteralPath $pri -Destination 'publish_x64' -Force } else { Write-Warning 'pri not found' }
+          $candDir = Get-ChildItem -Path (Join-Path $env:USERPROFILE '.nuget/packages/microsoft.windowsappsdk.winui/*/runtimes-framework/win-x64/native') -Directory -ErrorAction SilentlyContinue | Sort-Object FullName | Select-Object -Last 1
+          if ($candDir) {
+            Get-ChildItem -LiteralPath $candDir.FullName -Force | ForEach-Object {
+              if ($_.PSIsContainer) { $t = Join-Path 'publish_x64' $_.Name; New-Item -ItemType Directory -Path $t -Force | Out-Null; Copy-Item -Path (Join-Path $_.FullName '*') -Destination $t -Recurse -Force }
+              else { Copy-Item -LiteralPath $_.FullName -Destination 'publish_x64' -Force }
+            }
+            Write-Host ('Restored WinUI runtime from ' + $candDir.FullName)
+          } else { Write-Warning 'winui runtime nuget folder not found' }
+          if (Test-Path -LiteralPath 'publish_x64_installer') { Remove-Item -LiteralPath 'publish_x64_installer' -Recurse -Force }
+          Copy-Item -LiteralPath 'publish_x64' -Destination 'publish_x64_installer' -Recurse -Force
+          if (Test-Path -LiteralPath $pri) { Copy-Item -LiteralPath $pri -Destination 'publish_x64_installer' -Force }
+          New-Item -ItemType File -Path 'publish_x64_installer/.installed' -Force | Out-Null
+          & ./scripts/build-trim-publish.ps1 -Root 'publish_x64','publish_x64_installer'
+          & ./scripts/build-prune-tools.ps1 -Root 'publish_x64','publish_x64_installer' -Arch 'x64'
+          Pop-Location
 
       - name: Publish TUI AOT
         shell: pwsh
@@ -66,6 +82,7 @@ jobs:
           Push-Location src
           dotnet publish TubaWinUi3.Tui/TubaWinUi3.Tui.csproj -c Release -r win-x64 -p:Version=2.0.0 -o publish_tui_x64 *> $env:GITHUB_WORKSPACE/build-tui.log
           $code = $LASTEXITCODE
+          if ($code -eq 0 -and (Test-Path -LiteralPath 'publish_tui_x64/清风工具箱TUI兼容版.exe')) { Copy-Item -LiteralPath 'publish_tui_x64/清风工具箱TUI兼容版.exe' -Destination 'publish_x64_installer/清风工具箱TUI兼容版.exe' -Force }
           Pop-Location
           if ($code -ne 0) { throw ('dotnet publish tui failed ' + $code) }
 
